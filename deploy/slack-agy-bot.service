@@ -1,0 +1,18 @@
+[Unit]
+Description=Slack Antigravity CLI Socket Mode Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/slack-antigravity-bot
+EnvironmentFile=%h/slack-antigravity-bot/.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
+ExecStart=%h/slack-antigravity-bot/.venv/bin/python -m slack_agy_bot
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

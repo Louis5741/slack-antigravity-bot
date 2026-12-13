@@ -1,0 +1,133 @@
+"""Configuration loading and validation for slack-agy-bot."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Mapping
+
+from dotenv import load_dotenv
+
+
+class ConfigError(ValueError):
+    """Raised when required configuration is missing or invalid."""
+
+
+def parse_bool(value: str | None, default: bool = True) -> bool:
+    """Parse common boolean strings into a bool."""
+    if value is None or value.strip() == "":
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ConfigError(f"Invalid boolean value: {value!r}")
+
+
+def _parse_int(value: str | None, default: int, name: str, minimum: int) -> int:
+    """Parse an integer configuration value and enforce a lower bound."""
+    if value is None or value.strip() == "":
+        return default
+    try:
+        parsed = int(value.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an integer, got {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    return parsed
+
+
+@dataclass(frozen=True)
+class BotConfig:
+    """Validated runtime configuration for SlackAgyBot."""
+
+    slack_bot_token: str
+    slack_app_token: str
+    allowed_user_ids: frozenset[str]
+    agy_bin: str
+    agy_workspace: Path
+    agy_sandbox: bool
+    agy_timeout: str
+    agy_model: str | None
+    agy_effort: str | None
+    state_db_path: Path
+    max_concurrent_runs: int
+    max_thread_context_messages: int
+    log_level: str
+
+
+def load_config(
+    env_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> BotConfig:
+    """Load and validate configuration from environment variables (and optional .env)."""
+    if environ is None:
+        load_dotenv(dotenv_path=env_path)
+        env: Mapping[str, str] = os.environ
+    else:
+        env = environ
+
+    bot_token = (env.get("SLACK_BOT_TOKEN") or "").strip()
+    if not bot_token.startswith("xoxb-"):
+        raise ConfigError("SLACK_BOT_TOKEN is required and must start with 'xoxb-'.")
+
+    app_token = (env.get("SLACK_APP_TOKEN") or "").strip()
+    if not app_token.startswith("xapp-"):
+        raise ConfigError("SLACK_APP_TOKEN is required and must start with 'xapp-'.")
+
+    raw_allowed = env.get("ALLOWED_USER_IDS") or ""
+    allowed_user_ids = frozenset(
+        item.strip() for item in raw_allowed.split(",") if item.strip()
+    )
+    if not allowed_user_ids:
+        raise ConfigError(
+            "ALLOWED_USER_IDS must contain at least one Slack User ID (fail-closed)."
+        )
+
+    agy_bin = (env.get("AGY_BIN") or "agy").strip() or "agy"
+    workspace_raw = (env.get("AGY_WORKSPACE") or "~/workspace").strip() or "~/workspace"
+    agy_workspace = Path(workspace_raw).expanduser().resolve()
+
+    agy_sandbox = parse_bool(env.get("AGY_SANDBOX"), default=True)
+    agy_timeout = (env.get("AGY_TIMEOUT") or "10m").strip() or "10m"
+
+    agy_model_raw = (env.get("AGY_MODEL") or "").strip()
+    agy_model = agy_model_raw or None
+
+    agy_effort_raw = (env.get("AGY_EFFORT") or "").strip()
+    agy_effort = agy_effort_raw or None
+
+    db_raw = (env.get("STATE_DB_PATH") or "./data/state.db").strip() or "./data/state.db"
+    state_db_path = Path(db_raw).expanduser().resolve()
+
+    max_concurrent_runs = _parse_int(
+        env.get("MAX_CONCURRENT_RUNS"),
+        default=2,
+        name="MAX_CONCURRENT_RUNS",
+        minimum=1,
+    )
+    max_thread_context_messages = _parse_int(
+        env.get("MAX_THREAD_CONTEXT_MESSAGES"),
+        default=30,
+        name="MAX_THREAD_CONTEXT_MESSAGES",
+        minimum=0,
+    )
+    log_level = (env.get("LOG_LEVEL") or "INFO").strip().upper() or "INFO"
+
+    return BotConfig(
+        slack_bot_token=bot_token,
+        slack_app_token=app_token,
+        allowed_user_ids=allowed_user_ids,
+        agy_bin=agy_bin,
+        agy_workspace=agy_workspace,
+        agy_sandbox=agy_sandbox,
+        agy_timeout=agy_timeout,
+        agy_model=agy_model,
+        agy_effort=agy_effort,
+        state_db_path=state_db_path,
+        max_concurrent_runs=max_concurrent_runs,
+        max_thread_context_messages=max_thread_context_messages,
+        log_level=log_level,
+    )
