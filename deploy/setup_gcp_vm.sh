@@ -26,9 +26,11 @@ else
   echo "Swap already active."
 fi
 
-echo "==> [2/6] Installing system packages..."
+echo "==> [2/6] Installing system packages and enabling unprivileged userns for sandbox..."
 sudo apt-get update -y
 sudo apt-get install -y python3 python3-venv python3-pip git curl jq dbus-user-session
+echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/99-agy-userns.conf >/dev/null
+sudo sysctl --system >/dev/null || true
 
 echo "==> [3/6] Installing Antigravity CLI (agy) if missing..."
 export PATH="${HOME}/.local/bin:${PATH}"

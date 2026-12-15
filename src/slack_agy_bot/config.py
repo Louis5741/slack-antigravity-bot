@@ -10,8 +10,23 @@ from typing import Mapping
 from dotenv import load_dotenv
 
 
+DEFAULT_CLAUDE_SONNET_MODEL = "claude-sonnet-5-5-medium"
+DEFAULT_CLAUDE_OPUS_MODEL = "claude-opus-5-5-high"
+DEFAULT_GOOGLE_MODEL = "gemini-4-neon-medium"
+
+
 class ConfigError(ValueError):
     """Raised when required configuration is missing or invalid."""
+
+
+def is_claude_model(model: str) -> bool:
+    """Return True when the model slug targets an Anthropic Claude model."""
+    return model.strip().lower().startswith("claude-")
+
+
+def is_google_model(model: str) -> bool:
+    """Return True when the model slug targets a Google/Gemini model."""
+    return not is_claude_model(model)
 
 
 def parse_bool(value: str | None, default: bool = True) -> bool:
@@ -56,6 +71,19 @@ class BotConfig:
     max_concurrent_runs: int
     max_thread_context_messages: int
     log_level: str
+    claude_sonnet_model: str = DEFAULT_CLAUDE_SONNET_MODEL
+    claude_opus_model: str = DEFAULT_CLAUDE_OPUS_MODEL
+    google_fallback_model: str = DEFAULT_GOOGLE_MODEL
+    require_google_approval: bool = True
+    claude_low_quota_warn_pct: int = 10
+    agy_mode: str = "auto"
+    agy_routing_mode: str = "auto"
+    quota_watch_interval_seconds: int = 300
+
+    @property
+    def default_model(self) -> str:
+        """Return the default model slug, preferring Claude Sonnet when AGY_MODEL is unset."""
+        return self.agy_model or self.claude_sonnet_model
 
 
 def load_config(
@@ -116,6 +144,38 @@ def load_config(
     )
     log_level = (env.get("LOG_LEVEL") or "INFO").strip().upper() or "INFO"
 
+    claude_sonnet_model = (
+        env.get("AGY_SONNET_MODEL") or DEFAULT_CLAUDE_SONNET_MODEL
+    ).strip() or DEFAULT_CLAUDE_SONNET_MODEL
+    claude_opus_model = (
+        env.get("AGY_OPUS_MODEL") or DEFAULT_CLAUDE_OPUS_MODEL
+    ).strip() or DEFAULT_CLAUDE_OPUS_MODEL
+    google_fallback_model = (
+        env.get("AGY_GOOGLE_MODEL") or DEFAULT_GOOGLE_MODEL
+    ).strip() or DEFAULT_GOOGLE_MODEL
+    require_google_approval = parse_bool(
+        env.get("REQUIRE_GOOGLE_APPROVAL"),
+        default=True,
+    )
+    claude_low_quota_warn_pct = _parse_int(
+        env.get("CLAUDE_LOW_QUOTA_WARN_PCT"),
+        default=10,
+        name="CLAUDE_LOW_QUOTA_WARN_PCT",
+        minimum=0,
+    )
+    agy_mode = (env.get("AGY_MODE") if env.get("AGY_MODE") is not None else "auto").strip()
+    agy_routing_mode = (env.get("AGY_ROUTING_MODE") or "auto").strip().lower() or "auto"
+    if agy_routing_mode not in {"auto", "sonnet"}:
+        raise ConfigError(
+            f"AGY_ROUTING_MODE must be 'auto' or 'sonnet', got {agy_routing_mode!r}"
+        )
+    quota_watch_interval_seconds = _parse_int(
+        env.get("QUOTA_WATCH_INTERVAL_SECONDS"),
+        default=300,
+        name="QUOTA_WATCH_INTERVAL_SECONDS",
+        minimum=10,
+    )
+
     return BotConfig(
         slack_bot_token=bot_token,
         slack_app_token=app_token,
@@ -130,4 +190,12 @@ def load_config(
         max_concurrent_runs=max_concurrent_runs,
         max_thread_context_messages=max_thread_context_messages,
         log_level=log_level,
+        claude_sonnet_model=claude_sonnet_model,
+        claude_opus_model=claude_opus_model,
+        google_fallback_model=google_fallback_model,
+        require_google_approval=require_google_approval,
+        claude_low_quota_warn_pct=claude_low_quota_warn_pct,
+        agy_mode=agy_mode,
+        agy_routing_mode=agy_routing_mode,
+        quota_watch_interval_seconds=quota_watch_interval_seconds,
     )

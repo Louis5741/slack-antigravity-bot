@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from slack_agy_bot.agy_runner import AgyResult
+from slack_agy_bot.agy_runner import AgyResult, QuotaBucket, QuotaSnapshot
 from slack_agy_bot.bot import SlackAgyBot
 from slack_agy_bot.config import BotConfig
 from slack_agy_bot.state_store import StateStore
@@ -46,18 +46,55 @@ class _FakeClient:
         self.reactions.append(("remove", channel, timestamp, name))
 
 
+def _make_usage(
+    claude_5h: float = 1.0,
+    claude_weekly: float = 1.0,
+    gemini_5h: float = 0.8,
+    gemini_weekly: float = 0.8,
+) -> QuotaSnapshot:
+    return QuotaSnapshot(
+        claude_5h=QuotaBucket("3p-5h", "5h", "5h", claude_5h, "2026-12-15T17:46:18Z"),
+        claude_weekly=QuotaBucket("3p-weekly", "weekly", "weekly", claude_weekly, "2026-12-20T13:22:00Z"),
+        gemini_5h=QuotaBucket("gemini-5h", "5h", "5h", gemini_5h, "2026-12-15T17:46:18Z"),
+        gemini_weekly=QuotaBucket("gemini-weekly", "weekly", "weekly", gemini_weekly, "2026-12-20T13:22:00Z"),
+    )
+
+
 class _FakeRunner:
-    def __init__(self, response_text: str = "All done!", delay: float = 0.0) -> None:
-        self.calls: list[tuple[str, str | None]] = []
+    def __init__(
+        self,
+        response_text: str = "All done!",
+        delay: float = 0.0,
+        usage: QuotaSnapshot | None = None,
+        fail_claude_with_quota: bool = False,
+    ) -> None:
+        self.calls: list[tuple[str, str | None, str | None]] = []
         self.response_text = response_text
         self.delay = delay
+        self.usage = usage
+        self.fail_claude_with_quota = fail_claude_with_quota
         self._seq = 0
 
-    async def run(self, prompt: str, conversation_id: str | None = None) -> AgyResult:
+    async def run(
+        self,
+        prompt: str,
+        conversation_id: str | None = None,
+        model: str | None = None,
+    ) -> AgyResult:
         if self.delay:
             await asyncio.sleep(self.delay)
         self._seq += 1
-        self.calls.append((prompt, conversation_id))
+        self.calls.append((prompt, conversation_id, model))
+        if self.fail_claude_with_quota and model and model.startswith("claude-"):
+            return AgyResult(
+                ok=False,
+                conversation_id=conversation_id or "",
+                response="",
+                error="Claude quota limit reached",
+                status="ERROR",
+                duration_seconds=0.1,
+                stderr="",
+            )
         conv = conversation_id or f"conv-{self._seq}"
         return AgyResult(
             ok=True,
@@ -70,7 +107,10 @@ class _FakeRunner:
         )
 
     async def get_version(self) -> str:
-        return "agy 2.40.0"
+        return "agy 1.5.31"
+
+    async def get_usage(self) -> QuotaSnapshot | None:
+        return self.usage
 
 
 def _make_bot(tmp_path: Path, runner: Any = None) -> SlackAgyBot:
@@ -106,7 +146,7 @@ def test_is_authorized_event_filters_bots_subtypes_and_unknown_users(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_meta_commands_status_and_reset(tmp_path: Path) -> None:
-    runner = _FakeRunner()
+    runner = _FakeRunner(usage=_make_usage(claude_5h=0.9, claude_weekly=0.85))
     bot = _make_bot(tmp_path, runner=runner)
     bot.state_store.upsert_session("C1", "100.001", "conv-xyz", "100.002")
     client = _FakeClient()
@@ -117,7 +157,9 @@ async def test_meta_commands_status_and_reset(tmp_path: Path) -> None:
     )
     assert len(runner.calls) == 0
     assert "conv-xyz" in client.posted[-1]["text"]
-    assert "agy 2.40.0" in client.posted[-1]["text"]
+    assert "agy 1.5.31" in client.posted[-1]["text"]
+    assert "claude-sonnet-5-5-medium" in client.posted[-1]["text"]
+    assert "90%" in client.posted[-1]["text"]
 
     await bot.handle_message_event(
         {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !reset"},
@@ -143,8 +185,9 @@ async def test_thread_flow_with_muse_context_and_reactions(tmp_path: Path) -> No
     )
 
     assert len(runner.calls) == 1
-    sent_prompt, sent_conv = runner.calls[0]
+    sent_prompt, sent_conv, sent_model = runner.calls[0]
     assert sent_conv is None
+    assert sent_model == "claude-sonnet-5-5-medium"
     assert "[Muse]: Use FastAPI" in sent_prompt
     assert "build it" in sent_prompt
 
@@ -191,3 +234,317 @@ async def test_same_thread_concurrent_messages_serialize_and_resume(tmp_path: Pa
     assert len(runner.calls) == 2
     assert runner.calls[0][1] is None
     assert runner.calls[1][1] == "conv-1"
+
+
+@pytest.mark.asyncio
+async def test_sonnet_and_opus_switching(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage())
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !opus"},
+        client,
+    )
+    assert "claude-opus-5-5-high" in client.posted[-1]["text"]
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> design schema"},
+        client,
+    )
+    assert runner.calls[-1][2] == "claude-opus-5-5-high"
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !sonnet quick question"},
+        client,
+    )
+    assert runner.calls[-1][2] == "claude-sonnet-5-5-medium"
+    assert runner.calls[-1][0] == "quick question"
+
+
+@pytest.mark.asyncio
+async def test_claude_exhausted_blocks_google_until_explicit_allow_google(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage(claude_5h=0.0, claude_weekly=0.2))
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> implement auth"},
+        client,
+    )
+    assert len(runner.calls) == 0
+    assert "!allow-google" in client.posted[-1]["text"]
+    assert ("add", "C1", "100.002", "warning") in client.reactions
+
+    # Direct !model gemini-* must also be refused before !allow-google
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !model gemini-4-neon-medium"},
+        client,
+    )
+    assert "尚未允許" in client.posted[-1]["text"]
+
+    # !allow-google grants fallback and immediately executes the pending prompt
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !allow-google"},
+        client,
+    )
+    assert bot.state_store.get_google_allowed() is True
+    assert len(runner.calls) == 1
+    assert runner.calls[0][2] == "gemini-4-neon-medium"
+    assert "implement auth" in runner.calls[0][0]
+
+    # When Claude quota recovers (>0%), next message automatically uses Claude again!
+    runner.usage = _make_usage(claude_5h=0.5, claude_weekly=0.5)
+    bot._usage_cache = None
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.005", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> next task"},
+        client,
+    )
+    assert runner.calls[-1][2] == "claude-sonnet-5-5-medium"
+
+
+@pytest.mark.asyncio
+async def test_runtime_quota_error_and_allow_google_once(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage(claude_5h=0.0, claude_weekly=0.0), fail_claude_with_quota=True)
+    # Pretend cached usage didn't trigger pre-check (None initially) to hit runtime fallback path
+    runner.usage = None
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> run job"},
+        client,
+    )
+    assert len(runner.calls) == 1
+    assert runner.calls[0][2] == "claude-sonnet-5-5-medium"
+    assert "!allow-google" in client.posted[-1]["text"]
+
+    # !allow-google once runs pending prompt once with Google while keeping persistent policy False
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !allow-google once"},
+        client,
+    )
+    assert bot.state_store.get_google_allowed() is False
+    assert len(runner.calls) == 2
+    assert runner.calls[1][2] == "gemini-4-neon-medium"
+    assert "run job" in runner.calls[1][0]
+
+
+@pytest.mark.asyncio
+async def test_claude_only_and_usage_command(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage(claude_5h=0.05, claude_weekly=0.4))
+    bot = _make_bot(tmp_path, runner=runner)
+    bot.state_store.set_google_allowed(True)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !claude-only"},
+        client,
+    )
+    assert bot.state_store.get_google_allowed() is False
+    assert "僅用 Claude" in client.posted[-1]["text"]
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !usage"},
+        client,
+    )
+    assert "5%" in client.posted[-1]["text"]
+    assert "40%" in client.posted[-1]["text"]
+
+    # Low-quota warning appended when Claude <= 10%
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> check"},
+        client,
+    )
+    assert "Claude 額度偏低" in client.posted[-1]["text"]
+
+
+class _UpdatingFakeClient(_FakeClient):
+    def __init__(self, replies: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(replies=replies)
+        self.updated: list[dict[str, Any]] = []
+
+    async def chat_update(self, **kwargs: Any) -> dict[str, Any]:
+        self.updated.append(kwargs)
+        return {"ok": True, "ts": kwargs["ts"]}
+
+
+class _StreamingFakeRunner(_FakeRunner):
+    async def run(
+        self,
+        prompt: str,
+        conversation_id: str | None = None,
+        model: str | None = None,
+        on_progress: Any = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AgyResult:
+        from slack_agy_bot.agy_runner import StreamProgress
+
+        self._seq += 1
+        self.calls.append((prompt, conversation_id, model))
+        if on_progress is not None:
+            maybe = on_progress(
+                StreamProgress(
+                    step_type="agent_response",
+                    state="ACTIVE",
+                    text_preview="Streaming draft...",
+                    elapsed_seconds=3.0,
+                    model=model,
+                )
+            )
+            if asyncio.iscoroutine(maybe):
+                await maybe
+        if self.delay:
+            step = 0.02
+            elapsed = 0.0
+            while elapsed < self.delay:
+                if cancel_event is not None and cancel_event.is_set():
+                    return AgyResult(
+                        ok=False,
+                        conversation_id=conversation_id or "",
+                        response="",
+                        error="任務已由使用者中止。",
+                        status="CANCELLED",
+                        duration_seconds=elapsed,
+                        stderr="",
+                    )
+                await asyncio.sleep(step)
+                elapsed += step
+        if cancel_event is not None and cancel_event.is_set():
+            return AgyResult(
+                ok=False,
+                conversation_id=conversation_id or "",
+                response="",
+                error="任務已由使用者中止。",
+                status="CANCELLED",
+                duration_seconds=0.0,
+                stderr="",
+            )
+        return AgyResult(
+            ok=True,
+            conversation_id=conversation_id or f"conv-{self._seq}",
+            response=self.response_text,
+            error=None,
+            status="SUCCESS",
+            duration_seconds=0.5,
+            stderr="",
+        )
+
+
+@pytest.mark.asyncio
+async def test_auto_routing_escalates_complex_tasks_to_opus(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage())
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> hello"},
+        client,
+    )
+    assert runner.calls[-1][2] == "claude-sonnet-5-5-medium"
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> 請幫我設計系統架構"},
+        client,
+    )
+    assert runner.calls[-1][2] == "claude-opus-5-5-high"
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !auto"},
+        client,
+    )
+    assert "智慧自動分流" in client.posted[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_progress_card_and_stop_command(tmp_path: Path) -> None:
+    runner = _StreamingFakeRunner(response_text="Final streamed answer", delay=0.2)
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _UpdatingFakeClient()
+
+    # Normal run updates progress card in-place with final response
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> run fast"},
+        client,
+    )
+    assert any(u["text"] == "Final streamed answer" and u["blocks"] == [] for u in client.updated)
+
+    # Running task can be cancelled mid-flight via !stop without waiting on thread lock
+    client2 = _UpdatingFakeClient()
+    runner.delay = 2.0
+    task = asyncio.create_task(
+        bot.handle_message_event(
+            {"channel": "C1", "ts": "200.002", "thread_ts": "200.001", "user": "U_OWNER", "text": "<@UAGY> slow task"},
+            client2,
+        )
+    )
+    await asyncio.sleep(0.05)
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "200.003", "thread_ts": "200.001", "user": "U_OWNER", "text": "<@UAGY> !stop"},
+        client2,
+    )
+    await task
+    assert any("已中止" in u["text"] for u in client2.updated)
+    assert ("add", "C1", "200.002", "octagonal_sign") in client2.reactions
+
+
+@pytest.mark.asyncio
+async def test_interactive_buttons_and_quota_watcher_recovery(tmp_path: Path) -> None:
+    runner = _FakeRunner(usage=_make_usage(claude_5h=0.0, claude_weekly=0.5))
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _UpdatingFakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> build feature"},
+        client,
+    )
+    assert len(runner.calls) == 0
+    assert "blocks" in client.posted[-1]
+    assert len(bot.state_store.list_quota_watchers()) == 1
+
+    # Unauthorized button click is ignored
+    await bot.handle_allow_google_action(
+        {
+            "user": {"id": "U_STRANGER"},
+            "channel": {"id": "C1"},
+            "message": {"ts": "200.011", "thread_ts": "100.001"},
+            "actions": [{"value": "C1|100.001"}],
+        },
+        client,
+        persistent=True,
+    )
+    assert bot.state_store.get_google_allowed() is False
+
+    # Wait-reset button updates message and keeps watcher
+    await bot.handle_wait_reset_action(
+        {
+            "user": {"id": "U_OWNER"},
+            "channel": {"id": "C1"},
+            "message": {"ts": "200.011", "thread_ts": "100.001"},
+            "actions": [{"value": "C1|100.001|2026-12-15T17:46:18Z"}],
+        },
+        client,
+    )
+    assert "已設定提醒" in client.updated[-1]["text"]
+
+    # Quota recovers -> watcher notifies user with run-pending button
+    runner.usage = _make_usage(claude_5h=1.0, claude_weekly=0.9)
+    notified = await bot.check_quota_watchers_once(client)
+    assert notified == 1
+    assert bot.state_store.list_quota_watchers() == []
+    assert "Claude 額度已恢復" in client.posted[-1]["text"]
+    assert "blocks" in client.posted[-1]
+
+    # Clicking run_pending_claude resumes pending task using Claude
+    await bot.handle_run_pending_claude_action(
+        {
+            "user": {"id": "U_OWNER"},
+            "channel": {"id": "C1"},
+            "message": {"ts": client.posted[-1]["ts"], "thread_ts": "100.001"},
+            "actions": [{"value": "C1|100.001"}],
+        },
+        client,
+    )
+    assert len(runner.calls) == 1
+    assert runner.calls[0][2] == "claude-sonnet-5-5-medium"
+    assert "build feature" in runner.calls[0][0]

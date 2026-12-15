@@ -3,7 +3,15 @@
 from pathlib import Path
 import pytest
 
-from slack_agy_bot.config import ConfigError, load_config
+from slack_agy_bot.config import (
+    ConfigError,
+    DEFAULT_CLAUDE_OPUS_MODEL,
+    DEFAULT_CLAUDE_SONNET_MODEL,
+    DEFAULT_GOOGLE_MODEL,
+    is_claude_model,
+    is_google_model,
+    load_config,
+)
 
 
 def _base_env() -> dict[str, str]:
@@ -27,6 +35,15 @@ def test_load_config_valid_defaults() -> None:
     assert cfg.max_concurrent_runs == 2
     assert cfg.max_thread_context_messages == 30
     assert cfg.agy_workspace == Path("~/workspace").expanduser().resolve()
+    assert cfg.claude_sonnet_model == DEFAULT_CLAUDE_SONNET_MODEL
+    assert cfg.claude_opus_model == DEFAULT_CLAUDE_OPUS_MODEL
+    assert cfg.google_fallback_model == DEFAULT_GOOGLE_MODEL
+    assert cfg.default_model == DEFAULT_CLAUDE_SONNET_MODEL
+    assert cfg.require_google_approval is True
+    assert cfg.claude_low_quota_warn_pct == 10
+    assert cfg.agy_mode == "auto"
+    assert cfg.agy_routing_mode == "auto"
+    assert cfg.quota_watch_interval_seconds == 300
 
 
 def test_load_config_fail_closed_when_allowlist_empty() -> None:
@@ -74,3 +91,33 @@ def test_load_config_optional_fields() -> None:
     assert cfg.max_concurrent_runs == 3
     assert cfg.max_thread_context_messages == 0
     assert cfg.log_level == "DEBUG"
+
+
+def test_claude_and_google_model_helpers_and_overrides() -> None:
+    env = _base_env()
+    env.update(
+        {
+            "AGY_SONNET_MODEL": "claude-sonnet-5-5-high",
+            "AGY_OPUS_MODEL": "claude-opus-5-5-medium",
+            "AGY_GOOGLE_MODEL": "gemini-4-carbon-medium",
+            "REQUIRE_GOOGLE_APPROVAL": "false",
+            "CLAUDE_LOW_QUOTA_WARN_PCT": "15",
+            "AGY_MODE": "",
+            "AGY_ROUTING_MODE": "sonnet",
+            "QUOTA_WATCH_INTERVAL_SECONDS": "120",
+        }
+    )
+    cfg = load_config(environ=env)
+    assert cfg.default_model == "claude-sonnet-5-5-high"
+    assert cfg.claude_opus_model == "claude-opus-5-5-medium"
+    assert cfg.google_fallback_model == "gemini-4-carbon-medium"
+    assert cfg.require_google_approval is False
+    assert cfg.claude_low_quota_warn_pct == 15
+    assert cfg.agy_mode == ""
+    assert cfg.agy_routing_mode == "sonnet"
+    assert cfg.quota_watch_interval_seconds == 120
+
+    assert is_claude_model("claude-sonnet-5-5-medium") is True
+    assert is_claude_model("Claude-Opus-5-5-High") is True
+    assert is_google_model("claude-sonnet-5-5-medium") is False
+    assert is_google_model("gemini-4-neon-medium") is True

@@ -10,6 +10,7 @@ EnvironmentFile=%h/slack-antigravity-bot/.env
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
+Environment="SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22"
 ExecStart=%h/slack-antigravity-bot/.venv/bin/python -m slack_agy_bot
 Restart=on-failure
 RestartSec=5
