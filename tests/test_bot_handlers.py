@@ -467,7 +467,11 @@ async def test_streaming_progress_card_and_stop_command(tmp_path: Path) -> None:
         {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> run fast"},
         client,
     )
-    assert any(u["text"] == "Final streamed answer" and u["blocks"] == [] for u in client.updated)
+    assert len(client.posted) == 1
+    assert any(
+        "✅" in u["text"] and "Final streamed answer" in u["text"] and u["blocks"] == []
+        for u in client.updated
+    )
 
     # Running task can be cancelled mid-flight via !stop without waiting on thread lock
     client2 = _UpdatingFakeClient()
@@ -548,3 +552,51 @@ async def test_interactive_buttons_and_quota_watcher_recovery(tmp_path: Path) ->
     assert len(runner.calls) == 1
     assert runner.calls[0][2] == "claude-sonnet-5-5-medium"
     assert "build feature" in runner.calls[0][0]
+
+
+class _SlackResponseObj:
+    """Mimics slack_sdk AsyncSlackResponse (not a subclass of dict)."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+
+class _RealLikeSlackClient(_UpdatingFakeClient):
+    async def auth_test(self) -> Any:
+        return _SlackResponseObj({"user_id": "UAGY", "user": "antigravity", "team": "T1"})
+
+    async def users_info(self, user: str) -> Any:
+        return _SlackResponseObj({"user": {"id": user, "profile": {"display_name": "Louis"}}})
+
+    async def chat_postMessage(self, **kwargs: Any) -> Any:
+        raw = await super().chat_postMessage(**kwargs)
+        return _SlackResponseObj(raw)
+
+
+@pytest.mark.asyncio
+async def test_async_slack_response_object_updates_progress_and_clears_button(
+    tmp_path: Path,
+) -> None:
+    runner = _StreamingFakeRunner(response_text="All clear!", delay=0.05)
+    bot = _make_bot(tmp_path, runner=runner)
+    client = _RealLikeSlackClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> status"},
+        client,
+    )
+
+    assert len(client.posted) == 1
+    assert "啟動中" in client.posted[0]["text"]
+    assert len(client.updated) >= 1
+    final_update = client.updated[-1]
+    assert final_update["ts"] == client.posted[0]["ts"]
+    assert final_update["blocks"] == []
+    assert "✅" in final_update["text"]
+    assert "All clear!" in final_update["text"]

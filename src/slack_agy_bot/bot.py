@@ -42,6 +42,16 @@ _ALLOWED_SUBTYPES = {None, "file_share"}
 _USAGE_CACHE_TTL_SECONDS = 60.0
 _PROGRESS_UPDATE_INTERVAL_SECONDS = 2.5
 
+
+def _slack_get(resp: Any, key: str) -> Any:
+    """Safely read a key from a dict or Slack SDK AsyncSlackResponse object."""
+    if resp is None:
+        return None
+    getter = getattr(resp, "get", None)
+    if callable(getter):
+        return getter(key)
+    return None
+
 _STEP_LABELS = {
     "init": "正在啟動工作階段",
     "user_input": "已送出提示詞，模型思考中",
@@ -319,8 +329,9 @@ class SlackAgyBot:
             return self._bot_user_id
         try:
             auth = await client.auth_test()
-            if isinstance(auth, dict) and auth.get("user_id"):
-                self._bot_user_id = str(auth["user_id"])
+            uid = _slack_get(auth, "user_id")
+            if uid:
+                self._bot_user_id = str(uid)
         except Exception as exc:
             logger.debug("auth_test failed while resolving bot_user_id: %s", exc)
         return self._bot_user_id
@@ -412,7 +423,7 @@ class SlackAgyBot:
             await update_fn(**kwargs)
             return True
         except Exception as exc:
-            logger.debug("chat_update ignored for %s/%s: %s", channel_id, ts, exc)
+            logger.warning("chat_update failed for %s/%s: %s", channel_id, ts, exc)
             return False
 
     def _extract_action_context(
@@ -1006,6 +1017,7 @@ class SlackAgyBot:
             await self._safe_react(client, "add", channel_id, event_ts, "eyes")
             status_emoji = "white_check_mark"
             progress_ts: str | None = None
+            progress_finalized = False
             supports_update = callable(getattr(client, "chat_update", None))
             cancel_event = asyncio.Event()
             self._active_cancels[(channel_id, thread_ts)] = cancel_event
@@ -1111,10 +1123,11 @@ class SlackAgyBot:
                             text=initial_text,
                             blocks=_build_progress_blocks(initial_text, channel_id, thread_ts),
                         )
-                        if isinstance(prog_resp, dict) and prog_resp.get("ts"):
-                            progress_ts = str(prog_resp["ts"])
+                        ts_val = _slack_get(prog_resp, "ts")
+                        if ts_val:
+                            progress_ts = str(ts_val)
                     except Exception as exc:
-                        logger.debug("Could not post initial progress card: %s", exc)
+                        logger.warning("Could not post initial progress card: %s", exc)
 
                 last_progress_update = 0.0
 
@@ -1164,7 +1177,13 @@ class SlackAgyBot:
                     status_emoji = "octagonal_sign"
                     cancel_text = f"⏹️ 已中止這次任務（模型 `{target_model}`）。"
                     if progress_ts:
-                        await self._safe_chat_update(client, channel_id, progress_ts, cancel_text, blocks=[])
+                        progress_finalized = await self._safe_chat_update(
+                            client,
+                            channel_id,
+                            progress_ts,
+                            cancel_text,
+                            blocks=[],
+                        )
                     else:
                         await client.chat_postMessage(
                             channel=channel_id,
@@ -1190,7 +1209,13 @@ class SlackAgyBot:
                             status_emoji = "octagonal_sign"
                             cancel_text = f"⏹️ 已中止這次任務（模型 `{target_model}`）。"
                             if progress_ts:
-                                await self._safe_chat_update(client, channel_id, progress_ts, cancel_text, blocks=[])
+                                progress_finalized = await self._safe_chat_update(
+                                    client,
+                                    channel_id,
+                                    progress_ts,
+                                    cancel_text,
+                                    blocks=[],
+                                )
                             else:
                                 await client.chat_postMessage(
                                     channel=channel_id,
@@ -1225,6 +1250,7 @@ class SlackAgyBot:
                             alert_text,
                             blocks=blocks,
                         ):
+                            progress_finalized = True
                             return
                         await client.chat_postMessage(
                             channel=channel_id,
@@ -1244,6 +1270,7 @@ class SlackAgyBot:
                         err_text,
                         blocks=[],
                     ):
+                        progress_finalized = True
                         return
                     await client.chat_postMessage(
                         channel=channel_id,
@@ -1262,6 +1289,14 @@ class SlackAgyBot:
                     reply_text = f"_(原對話已失效，已自動開啟新對話繼續)_\n\n{reply_text}"
                 if fallback_note:
                     reply_text = f"{fallback_note}{reply_text}"
+                if progress_ts:
+                    duration_part = (
+                        f"（{result.duration_seconds:.1f}s）"
+                        if result.duration_seconds is not None
+                        else ""
+                    )
+                    done_header = f"✅ `{target_model}`{duration_part}{routing_badge}\n\n"
+                    reply_text = f"{done_header}{reply_text}"
 
                 post_usage_warning = ""
                 if is_claude_model(target_model):
@@ -1307,6 +1342,7 @@ class SlackAgyBot:
                         preview,
                         blocks=[],
                     ):
+                        progress_finalized = True
                         last_reply_ts = progress_ts
                     else:
                         post_resp = await client.chat_postMessage(
@@ -1314,8 +1350,9 @@ class SlackAgyBot:
                             thread_ts=thread_ts,
                             text=preview,
                         )
-                        if isinstance(post_resp, dict) and post_resp.get("ts"):
-                            last_reply_ts = str(post_resp["ts"])
+                        ts_val = _slack_get(post_resp, "ts")
+                        if ts_val:
+                            last_reply_ts = str(ts_val)
                     await client.files_upload_v2(
                         channel=channel_id,
                         thread_ts=thread_ts,
@@ -1333,6 +1370,7 @@ class SlackAgyBot:
                             chunk,
                             blocks=[],
                         ):
+                            progress_finalized = True
                             last_reply_ts = progress_ts
                         else:
                             post_resp = await client.chat_postMessage(
@@ -1340,8 +1378,9 @@ class SlackAgyBot:
                                 thread_ts=thread_ts,
                                 text=chunk,
                             )
-                            if isinstance(post_resp, dict) and post_resp.get("ts"):
-                                last_reply_ts = str(post_resp["ts"])
+                            ts_val = _slack_get(post_resp, "ts")
+                            if ts_val:
+                                last_reply_ts = str(ts_val)
 
                 if result.conversation_id:
                     self.state_store.upsert_session(
@@ -1361,7 +1400,7 @@ class SlackAgyBot:
                     err_msg,
                     blocks=[],
                 ):
-                    pass
+                    progress_finalized = True
                 else:
                     await client.chat_postMessage(
                         channel=channel_id,
@@ -1369,6 +1408,14 @@ class SlackAgyBot:
                         text=err_msg,
                     )
             finally:
+                if progress_ts and not progress_finalized:
+                    await self._safe_chat_update(
+                        client,
+                        channel_id,
+                        progress_ts,
+                        "ℹ️ 任務已結束。",
+                        blocks=[],
+                    )
                 self._active_cancels.pop((channel_id, thread_ts), None)
                 await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
                 await self._safe_react(client, "add", channel_id, event_ts, status_emoji)

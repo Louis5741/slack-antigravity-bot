@@ -66,7 +66,7 @@ class AuthorResolver:
         display = user_id
         try:
             resp = await client.users_info(user=user_id)
-            user_obj = resp.get("user") if isinstance(resp, dict) else None
+            user_obj = resp.get("user") if callable(getattr(resp, "get", None)) else None
             if isinstance(user_obj, dict):
                 profile = user_obj.get("profile") or {}
                 display = (
