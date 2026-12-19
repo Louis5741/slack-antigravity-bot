@@ -171,3 +171,42 @@ def test_muse_mail_config_defaults_transports_and_validation() -> None:
     bad_env["MUSE_WEBHOOK_URL"] = "ftp://invalid.example.com"
     with pytest.raises(ConfigError, match="MUSE_WEBHOOK_URL"):
         load_config(environ=bad_env)
+
+
+def test_discuss_config_defaults_overrides_and_validation() -> None:
+    default_cfg = load_config(environ=_base_env())
+    assert default_cfg.muse_slack_user_id is None
+    assert default_cfg.discuss_default_rounds == 2
+    assert default_cfg.discuss_max_rounds == 3
+    assert default_cfg.discuss_muse_wait_timeout_seconds == 180
+    assert default_cfg.discuss_poll_interval_seconds == 5.0
+    assert default_cfg.discuss_muse_settle_seconds == 4.0
+
+    custom_env = _base_env()
+    custom_env.update(
+        {
+            "MUSE_SLACK_USER_ID": "UMUSE123",
+            "DISCUSS_DEFAULT_ROUNDS": "3",
+            "DISCUSS_MAX_ROUNDS": "3",
+            "DISCUSS_MUSE_WAIT_TIMEOUT_SECONDS": "240",
+            "DISCUSS_POLL_INTERVAL_SECONDS": "2.5",
+            "DISCUSS_MUSE_SETTLE_SECONDS": "0",
+        }
+    )
+    custom_cfg = load_config(environ=custom_env)
+    assert custom_cfg.muse_slack_user_id == "UMUSE123"
+    assert custom_cfg.discuss_default_rounds == 3
+    assert custom_cfg.discuss_max_rounds == 3
+    assert custom_cfg.discuss_muse_wait_timeout_seconds == 240
+    assert custom_cfg.discuss_poll_interval_seconds == 2.5
+    assert custom_cfg.discuss_muse_settle_seconds == 0.0
+
+    bad_env = _base_env()
+    bad_env.update(
+        {
+            "DISCUSS_DEFAULT_ROUNDS": "4",
+            "DISCUSS_MAX_ROUNDS": "3",
+        }
+    )
+    with pytest.raises(ConfigError, match="DISCUSS_DEFAULT_ROUNDS"):
+        load_config(environ=bad_env)

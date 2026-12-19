@@ -54,6 +54,19 @@ def _parse_int(value: str | None, default: int, name: str, minimum: int) -> int:
     return parsed
 
 
+def _parse_float(value: str | None, default: float, name: str, minimum: float) -> float:
+    """Parse a float configuration value and enforce a lower bound."""
+    if value is None or value.strip() == "":
+        return default
+    try:
+        parsed = float(value.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    return parsed
+
+
 @dataclass(frozen=True)
 class BotConfig:
     """Validated runtime configuration for SlackAgyBot."""
@@ -88,6 +101,12 @@ class BotConfig:
     muse_smtp_password: str | None = None
     muse_smtp_from: str | None = None
     muse_default_channel_name: str | None = None
+    muse_slack_user_id: str | None = None
+    discuss_default_rounds: int = 2
+    discuss_max_rounds: int = 3
+    discuss_muse_wait_timeout_seconds: int = 180
+    discuss_poll_interval_seconds: float = 5.0
+    discuss_muse_settle_seconds: float = 4.0
 
     @property
     def default_model(self) -> str:
@@ -219,6 +238,42 @@ def load_config(
     muse_smtp_password = (env.get("MUSE_SMTP_PASSWORD") or "").strip() or None
     muse_smtp_from = (env.get("MUSE_SMTP_FROM") or "").strip() or None
     muse_default_channel_name = (env.get("MUSE_DEFAULT_CHANNEL_NAME") or "").strip() or None
+    muse_slack_user_id = (env.get("MUSE_SLACK_USER_ID") or "").strip() or None
+    discuss_default_rounds = _parse_int(
+        env.get("DISCUSS_DEFAULT_ROUNDS"),
+        default=2,
+        name="DISCUSS_DEFAULT_ROUNDS",
+        minimum=1,
+    )
+    discuss_max_rounds = _parse_int(
+        env.get("DISCUSS_MAX_ROUNDS"),
+        default=3,
+        name="DISCUSS_MAX_ROUNDS",
+        minimum=1,
+    )
+    if discuss_default_rounds > discuss_max_rounds:
+        raise ConfigError(
+            f"DISCUSS_DEFAULT_ROUNDS ({discuss_default_rounds}) cannot exceed "
+            f"DISCUSS_MAX_ROUNDS ({discuss_max_rounds})."
+        )
+    discuss_muse_wait_timeout_seconds = _parse_int(
+        env.get("DISCUSS_MUSE_WAIT_TIMEOUT_SECONDS"),
+        default=180,
+        name="DISCUSS_MUSE_WAIT_TIMEOUT_SECONDS",
+        minimum=10,
+    )
+    discuss_poll_interval_seconds = _parse_float(
+        env.get("DISCUSS_POLL_INTERVAL_SECONDS"),
+        default=5.0,
+        name="DISCUSS_POLL_INTERVAL_SECONDS",
+        minimum=1.0,
+    )
+    discuss_muse_settle_seconds = _parse_float(
+        env.get("DISCUSS_MUSE_SETTLE_SECONDS"),
+        default=4.0,
+        name="DISCUSS_MUSE_SETTLE_SECONDS",
+        minimum=0.0,
+    )
 
     return BotConfig(
         slack_bot_token=bot_token,
@@ -251,4 +306,10 @@ def load_config(
         muse_smtp_password=muse_smtp_password,
         muse_smtp_from=muse_smtp_from,
         muse_default_channel_name=muse_default_channel_name,
+        muse_slack_user_id=muse_slack_user_id,
+        discuss_default_rounds=discuss_default_rounds,
+        discuss_max_rounds=discuss_max_rounds,
+        discuss_muse_wait_timeout_seconds=discuss_muse_wait_timeout_seconds,
+        discuss_poll_interval_seconds=discuss_poll_interval_seconds,
+        discuss_muse_settle_seconds=discuss_muse_settle_seconds,
     )

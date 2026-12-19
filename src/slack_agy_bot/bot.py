@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 import inspect
 import logging
+import re
 import time
 from typing import Any
 
@@ -34,6 +36,7 @@ from .slack_context import (
     build_prompt,
     collect_thread_context,
     strip_bot_mention,
+    ts_to_decimal,
 )
 from .state_store import StateStore
 
@@ -162,7 +165,28 @@ class _PromptAction:
     prompt: str
     override_model: str | None = None
     allow_google_once: bool = False
-    followup_muse_instruction: str | None = None
+    discuss_rounds: int = 0
+
+
+def _parse_discuss_args(
+    rest: str,
+    default_rounds: int,
+    max_rounds: int,
+) -> tuple[int, str] | tuple[None, str]:
+    """Parse optional single-digit round count prefix for `!discuss`."""
+    cleaned = rest.strip()
+    match = re.match(r"^(\d)\s+(.+)$", cleaned, flags=re.DOTALL)
+    if match:
+        count = int(match.group(1))
+        topic = match.group(2).strip()
+        if 1 <= count <= max_rounds:
+            return count, topic
+        return (
+            None,
+            f"討論回合數請設在 1～{max_rounds} 之間（預設 {default_rounds}），"
+            "例如：`!discuss 2 題目` 或 `!discuss 3 題目`。",
+        )
+    return default_rounds, cleaned
 
 
 def _format_bucket_line(label: str, pct: int | None, reset_time: str | None) -> str:
@@ -228,6 +252,7 @@ class SlackAgyBot:
         self.app = app or AsyncApp(token=config.slack_bot_token)
         self._thread_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_cancels: dict[tuple[str, str], asyncio.Event] = {}
+        self._active_discussions: dict[tuple[str, str], asyncio.Event] = {}
         self._channel_name_cache: dict[str, str | None] = {}
         self._semaphore = asyncio.Semaphore(config.max_concurrent_runs)
         self._bot_user_id: str | None = None
@@ -481,9 +506,14 @@ class SlackAgyBot:
         if not channel_id or not thread_ts:
             return
 
-        cancel_event = self._active_cancels.get((channel_id, thread_ts))
-        if cancel_event is not None:
-            cancel_event.set()
+        key = (channel_id, thread_ts)
+        cancel_event = self._active_cancels.get(key)
+        discuss_cancel = self._active_discussions.get(key)
+        if cancel_event is not None or discuss_cancel is not None:
+            if cancel_event is not None:
+                cancel_event.set()
+            if discuss_cancel is not None:
+                discuss_cancel.set()
             if message_ts:
                 await self._safe_chat_update(
                     client,
@@ -735,14 +765,17 @@ class SlackAgyBot:
         client: Any,
         *,
         react: bool = True,
-    ) -> bool:
+        context_before_ts: str | None = None,
+        status_prefix: str | None = None,
+        with_stop_button: bool = False,
+    ) -> tuple[bool, str | None]:
         if not self.muse_trigger.enabled:
             await client.chat_postMessage(
                 channel=channel_id,
                 thread_ts=thread_ts,
                 text=self._muse_not_configured_hint(),
             )
-            return False
+            return False, None
 
         if react and event_ts:
             await self._safe_react(client, "add", channel_id, event_ts, "eyes")
@@ -754,7 +787,7 @@ class SlackAgyBot:
             client=client,
             channel_id=channel_id,
             thread_ts=thread_ts,
-            current_ts=event_ts or thread_ts,
+            current_ts=context_before_ts or event_ts or thread_ts,
             bot_user_id=bot_user_id,
             last_seen_ts=None,
             author_resolver=self.author_resolver,
@@ -778,19 +811,25 @@ class SlackAgyBot:
             preview = " ".join(instruction.split())
             if len(preview) > 120:
                 preview = f"{preview[:120]}…"
-            await client.chat_postMessage(
-                channel=channel_id,
-                thread_ts=thread_ts,
-                text=(
-                    f"📨 已透過 Muse Mail 喚醒 Muse（`{result.transport}` → `{result.recipient}`）\n"
-                    f"• 指令：`{preview}`\n"
-                    "• 預計 15～40 秒內 Muse 會直接回覆在這個 Thread。"
-                ),
+            prefix = status_prefix or ""
+            msg_text = (
+                f"{prefix}📨 已透過 Muse Mail 喚醒 Muse（`{result.transport}` → `{result.recipient}`）\n"
+                f"• 指令：`{preview}`\n"
+                "• 預計 15～40 秒內 Muse 會直接回覆在這個 Thread。"
             )
+            post_kwargs: dict[str, Any] = {
+                "channel": channel_id,
+                "thread_ts": thread_ts,
+                "text": msg_text,
+            }
+            if with_stop_button and callable(getattr(client, "chat_update", None)):
+                post_kwargs["blocks"] = _build_progress_blocks(msg_text, channel_id, thread_ts)
+            resp = await client.chat_postMessage(**post_kwargs)
+            ts_val = _slack_get(resp, "ts")
             if react and event_ts:
                 await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
                 await self._safe_react(client, "add", channel_id, event_ts, "white_check_mark")
-            return True
+            return True, str(ts_val) if ts_val else None
 
         await client.chat_postMessage(
             channel=channel_id,
@@ -800,7 +839,339 @@ class SlackAgyBot:
         if react and event_ts:
             await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
             await self._safe_react(client, "add", channel_id, event_ts, "x")
-        return False
+        return False, None
+
+    async def _latest_thread_ts(
+        self,
+        client: Any,
+        channel_id: str,
+        thread_ts: str,
+        fallback_ts: str,
+    ) -> str:
+        try:
+            resp = await client.conversations_replies(
+                channel=channel_id,
+                ts=thread_ts,
+                limit=100,
+            )
+            messages = _slack_get(resp, "messages") or []
+            best_ts = fallback_ts
+            best_dec = ts_to_decimal(fallback_ts)
+            for msg in messages:
+                msg_ts = str(msg.get("ts") or "")
+                if not msg_ts:
+                    continue
+                msg_dec = ts_to_decimal(msg_ts)
+                if msg_dec > best_dec:
+                    best_dec = msg_dec
+                    best_ts = msg_ts
+            return best_ts
+        except Exception as exc:
+            logger.debug("Could not fetch latest thread ts for %s/%s: %s", channel_id, thread_ts, exc)
+            return fallback_ts
+
+    def _is_muse_reply_message(
+        self,
+        msg: Mapping[str, Any],
+        bot_user_id: str | None,
+    ) -> bool:
+        text = str(msg.get("text") or "").strip()
+        files = msg.get("files")
+        if not text and not files:
+            return False
+        msg_user = msg.get("user")
+        if bot_user_id and msg_user == bot_user_id:
+            return False
+        if self.config.muse_slack_user_id:
+            return msg_user == self.config.muse_slack_user_id
+        return msg_user not in self.config.allowed_user_ids
+
+    async def _wait_for_muse_reply(
+        self,
+        client: Any,
+        channel_id: str,
+        thread_ts: str,
+        after_ts: str,
+        bot_user_id: str | None,
+        cancel_event: asyncio.Event,
+    ) -> tuple[str | None, bool]:
+        after_dec = ts_to_decimal(after_ts)
+        deadline = time.monotonic() + self.config.discuss_muse_wait_timeout_seconds
+
+        def _find_latest_muse_ts(messages: list[dict[str, Any]]) -> str | None:
+            latest_ts: str | None = None
+            latest_dec = after_dec
+            for msg in messages:
+                msg_ts = str(msg.get("ts") or "")
+                if not msg_ts:
+                    continue
+                msg_dec = ts_to_decimal(msg_ts)
+                if msg_dec <= after_dec:
+                    continue
+                if not self._is_muse_reply_message(msg, bot_user_id):
+                    continue
+                if latest_ts is None or msg_dec > latest_dec:
+                    latest_dec = msg_dec
+                    latest_ts = msg_ts
+            return latest_ts
+
+        while True:
+            if cancel_event.is_set():
+                return None, True
+
+            try:
+                resp = await client.conversations_replies(
+                    channel=channel_id,
+                    ts=thread_ts,
+                    limit=100,
+                )
+                messages = _slack_get(resp, "messages") or []
+                found_ts = _find_latest_muse_ts(messages)
+            except Exception as exc:
+                logger.debug("Polling Muse reply failed in %s/%s: %s", channel_id, thread_ts, exc)
+                found_ts = None
+
+            if found_ts is not None:
+                if self.config.discuss_muse_settle_seconds > 0:
+                    try:
+                        await asyncio.wait_for(
+                            cancel_event.wait(),
+                            timeout=self.config.discuss_muse_settle_seconds,
+                        )
+                        return None, True
+                    except asyncio.TimeoutError:
+                        pass
+                    try:
+                        resp = await client.conversations_replies(
+                            channel=channel_id,
+                            ts=thread_ts,
+                            limit=100,
+                        )
+                        messages = _slack_get(resp, "messages") or []
+                        settled_ts = _find_latest_muse_ts(messages)
+                        if settled_ts is not None:
+                            found_ts = settled_ts
+                    except Exception as exc:
+                        logger.debug("Final Muse reply fetch failed in %s/%s: %s", channel_id, thread_ts, exc)
+                return found_ts, False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, False
+
+            try:
+                await asyncio.wait_for(
+                    cancel_event.wait(),
+                    timeout=min(self.config.discuss_poll_interval_seconds, remaining),
+                )
+                return None, True
+            except asyncio.TimeoutError:
+                continue
+
+    async def _run_discuss_session(
+        self,
+        topic: str,
+        rounds: int,
+        channel_id: str,
+        thread_ts: str,
+        event_ts: str,
+        user_id: str,
+        client: Any,
+    ) -> None:
+        key = (channel_id, thread_ts)
+        if key in self._active_discussions:
+            await client.chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text="這個 Thread 目前已經有一場進行中的雙 AI 討論（可先輸入 `!stop` 中止）。",
+            )
+            return
+
+        discuss_cancel = asyncio.Event()
+        self._active_discussions[key] = discuss_cancel
+        bot_user_id = await self._ensure_bot_user_id(client)
+        await self._safe_react(client, "add", channel_id, event_ts, "eyes")
+        final_emoji = "white_check_mark"
+        next_context_before_ts: str | None = None
+
+        try:
+            for round_idx in range(1, rounds + 1):
+                if round_idx == 1:
+                    agy_prompt = (
+                        f"【雙 AI 討論｜第 1/{rounds} 回合：Antigravity 初始觀點】\n"
+                        f"題目：{topic}\n\n"
+                        "請提出你結構化的分析、具體方案與取捨理由，供接下來的交叉討論使用。"
+                    )
+                else:
+                    agy_prompt = (
+                        f"【雙 AI 討論｜第 {round_idx}/{rounds} 回合：回應 Muse 質疑並深化修正】\n"
+                        f"原題目：{topic}\n\n"
+                        "請仔細閱讀上方 Thread 中 Muse 剛才的回覆：\n"
+                        "1. 指出哪些質疑或盲點有道理，並直接修正／強化方案。\n"
+                        "2. 若有你不同意的論點，提出具體理由或反證。\n"
+                        "3. 聚焦剩餘關鍵分歧，不要重複雙方已經達成共識的部分。"
+                    )
+
+                ok = await self._run_prompt_in_thread(
+                    prompt=agy_prompt,
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    event_ts=event_ts,
+                    user_id=user_id,
+                    client=client,
+                    context_before_ts=next_context_before_ts,
+                    react=False,
+                )
+                if discuss_cancel.is_set():
+                    final_emoji = "octagonal_sign"
+                    await client.chat_postMessage(
+                        channel=channel_id,
+                        thread_ts=thread_ts,
+                        text="⏹️ 已中止雙 AI 討論。",
+                    )
+                    return
+                if not ok:
+                    final_emoji = "warning"
+                    return
+
+                latest_before_muse = await self._latest_thread_ts(
+                    client,
+                    channel_id,
+                    thread_ts,
+                    event_ts,
+                )
+                muse_context_before = str(ts_to_decimal(latest_before_muse) + Decimal("0.000001"))
+
+                if round_idx == 1:
+                    muse_instruction = (
+                        f"!critique 【雙 AI 討論 第 1/{rounds} 回合】"
+                        f"請先閱讀剛才 Antigravity 在這個 Thread 針對「{topic[:120]}」的提案，"
+                        "指出其中最關鍵的 3～5 個盲點、風險或不同觀點，並提出替代思路。"
+                    )
+                elif round_idx < rounds:
+                    muse_instruction = (
+                        f"!critique 【雙 AI 討論 第 {round_idx}/{rounds} 回合】"
+                        "請閱讀 Antigravity 剛才針對你質疑所做的回應與修正，"
+                        "指出哪些問題已解決、哪些關鍵漏洞仍未解決或出現新風險，聚焦尚未收斂的核心分歧。"
+                    )
+                else:
+                    muse_instruction = (
+                        f"!critique 【雙 AI 討論 第 {round_idx}/{rounds} 回合（Muse 最終檢核）】"
+                        "請閱讀 Antigravity 最新修正方案，確認目前方案是否仍有致命風險，"
+                        "並給出你的最終立場與補充建議，接著將由 Antigravity 做最終結案總結。"
+                    )
+
+                wake_ok, wait_card_ts = await self._trigger_muse_in_thread(
+                    instruction=muse_instruction,
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    event_ts=event_ts,
+                    client=client,
+                    react=False,
+                    context_before_ts=muse_context_before,
+                    status_prefix=f"💬 雙 AI 討論（第 {round_idx}/{rounds} 回合）｜",
+                    with_stop_button=True,
+                )
+                if not wake_ok:
+                    final_emoji = "x"
+                    return
+
+                muse_reply_ts, cancelled = await self._wait_for_muse_reply(
+                    client=client,
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    after_ts=latest_before_muse,
+                    bot_user_id=bot_user_id,
+                    cancel_event=discuss_cancel,
+                )
+                if cancelled:
+                    final_emoji = "octagonal_sign"
+                    cancel_text = f"⏹️ 已中止雙 AI 討論（於第 {round_idx}/{rounds} 回合等待 Muse 時中止）。"
+                    if not (
+                        wait_card_ts
+                        and await self._safe_chat_update(
+                            client,
+                            channel_id,
+                            wait_card_ts,
+                            cancel_text,
+                            blocks=[],
+                        )
+                    ):
+                        await client.chat_postMessage(
+                            channel=channel_id,
+                            thread_ts=thread_ts,
+                            text=cancel_text,
+                        )
+                    return
+
+                if muse_reply_ts is None:
+                    final_emoji = "warning"
+                    timeout_text = (
+                        f"⏰ 等待 Muse 第 {round_idx}/{rounds} 回合回覆逾時"
+                        f"（超過 {self.config.discuss_muse_wait_timeout_seconds} 秒），已結束自動接力。"
+                        "若 Muse 稍後回覆，你隨時可以直接 `@Antigravity` 繼續。"
+                    )
+                    if not (
+                        wait_card_ts
+                        and await self._safe_chat_update(
+                            client,
+                            channel_id,
+                            wait_card_ts,
+                            timeout_text,
+                            blocks=[],
+                        )
+                    ):
+                        await client.chat_postMessage(
+                            channel=channel_id,
+                            thread_ts=thread_ts,
+                            text=timeout_text,
+                        )
+                    return
+
+                if wait_card_ts:
+                    await self._safe_chat_update(
+                        client,
+                        channel_id,
+                        wait_card_ts,
+                        f"✅ 已收到 Muse 第 {round_idx}/{rounds} 回合回覆，Antigravity 接續中…",
+                        blocks=[],
+                    )
+                next_context_before_ts = str(ts_to_decimal(muse_reply_ts) + Decimal("0.000001"))
+
+            synthesis_prompt = (
+                "【雙 AI 討論｜最終收斂結論】\n"
+                f"原題目：{topic}\n\n"
+                f"已完成 {rounds} 回合的 Antigravity × Muse 交叉討論。"
+                "請整合這個 Thread 中雙方的觀點，輸出一份精簡、可執行的最終結案報告：\n"
+                "1. **最終推薦方案**\n"
+                "2. **採納的 Muse 關鍵建議**\n"
+                "3. **仍需注意的風險與取捨**\n"
+                "4. **具體下一步行動清單**"
+            )
+            final_ok = await self._run_prompt_in_thread(
+                prompt=synthesis_prompt,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                user_id=user_id,
+                client=client,
+                context_before_ts=next_context_before_ts,
+                react=False,
+            )
+            if not final_ok:
+                final_emoji = "warning"
+        except Exception as exc:
+            final_emoji = "x"
+            logger.exception("Unhandled error during discuss session in %s/%s", channel_id, thread_ts)
+            await client.chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text=f"❌ 雙 AI 討論發生未預期錯誤：`{exc}`",
+            )
+        finally:
+            self._active_discussions.pop(key, None)
+            await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
+            await self._safe_react(client, "add", channel_id, event_ts, final_emoji)
 
     async def _handle_meta_command(
         self,
@@ -829,7 +1200,7 @@ class SlackAgyBot:
                 "*Meta Muse 協作喚醒（需設定 Muse Mail）*",
                 "• `!muse <指令或問題>`：透過 Muse Mail 喚醒 Muse 並要求回覆在這個 Thread",
                 "• `!muse !status` / `!muse !critique`：轉交 `slack-commands` 指令給 Muse",
-                "• `!discuss <題目>`：Antigravity 先回答，完成後自動喚醒 Muse 進行 `!critique` 挑刺討論",
+                "• `!discuss [2|3] <題目>`：Antigravity × Muse 自動來回交叉討論（預設 2 回合，最多 3 回合，可用 `!stop` 中止）",
             ]
             await client.chat_postMessage(
                 channel=channel_id,
@@ -855,7 +1226,10 @@ class SlackAgyBot:
                 await client.chat_postMessage(
                     channel=channel_id,
                     thread_ts=thread_ts,
-                    text="請在 `!discuss` 後面輸入要讓 Antigravity 與 Muse 一起討論的題目。",
+                    text=(
+                        f"請在 `!discuss` 後面輸入要討論的題目（預設 {self.config.discuss_default_rounds} 回合，"
+                        f"最多 {self.config.discuss_max_rounds} 回合，例如：`!discuss 3 題目`）。"
+                    ),
                 )
                 return True, None
             if not self.muse_trigger.enabled:
@@ -865,16 +1239,36 @@ class SlackAgyBot:
                     text=self._muse_not_configured_hint(),
                 )
                 return True, None
-            followup = (
-                f"!critique 請先閱讀剛才 Antigravity 在這個 Thread 針對「{rest[:120]}」的回覆，"
-                "指出其中的盲點、風險或不同觀點，並補充你的建議。"
+            if (channel_id, thread_ts) in self._active_discussions:
+                await client.chat_postMessage(
+                    channel=channel_id,
+                    thread_ts=thread_ts,
+                    text="這個 Thread 目前已經有一場進行中的雙 AI 討論（可先輸入 `!stop` 中止）。",
+                )
+                return True, None
+            rounds_or_none, topic_or_err = _parse_discuss_args(
+                rest,
+                self.config.discuss_default_rounds,
+                self.config.discuss_max_rounds,
             )
-            return False, _PromptAction(prompt=rest, followup_muse_instruction=followup)
+            if rounds_or_none is None:
+                await client.chat_postMessage(
+                    channel=channel_id,
+                    thread_ts=thread_ts,
+                    text=topic_or_err,
+                )
+                return True, None
+            return False, _PromptAction(prompt=topic_or_err, discuss_rounds=rounds_or_none)
 
         if head == "!stop" and not rest:
-            cancel_event = self._active_cancels.get((channel_id, thread_ts))
-            if cancel_event is not None:
-                cancel_event.set()
+            key = (channel_id, thread_ts)
+            cancel_event = self._active_cancels.get(key)
+            discuss_cancel = self._active_discussions.get(key)
+            if cancel_event is not None or discuss_cancel is not None:
+                if cancel_event is not None:
+                    cancel_event.set()
+                if discuss_cancel is not None:
+                    discuss_cancel.set()
                 msg = "⏹️ 正在中止這個 Thread 執行中的任務…"
             else:
                 msg = "這個 Thread 目前沒有執行中的任務。"
@@ -1187,7 +1581,19 @@ class SlackAgyBot:
         if handled or action is None:
             return
 
-        succeeded = await self._run_prompt_in_thread(
+        if action.discuss_rounds > 0:
+            await self._run_discuss_session(
+                topic=action.prompt,
+                rounds=action.discuss_rounds,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                user_id=user_id,
+                client=client,
+            )
+            return
+
+        await self._run_prompt_in_thread(
             prompt=action.prompt,
             channel_id=channel_id,
             thread_ts=thread_ts,
@@ -1197,15 +1603,6 @@ class SlackAgyBot:
             override_model=action.override_model,
             allow_google_once=action.allow_google_once,
         )
-        if succeeded and action.followup_muse_instruction:
-            await self._trigger_muse_in_thread(
-                instruction=action.followup_muse_instruction,
-                channel_id=channel_id,
-                thread_ts=thread_ts,
-                event_ts=event_ts,
-                client=client,
-                react=False,
-            )
 
     async def _run_prompt_in_thread(
         self,
@@ -1218,11 +1615,13 @@ class SlackAgyBot:
         override_model: str | None = None,
         allow_google_once: bool = False,
         context_before_ts: str | None = None,
+        react: bool = True,
     ) -> bool:
         bot_user_id = await self._ensure_bot_user_id(client)
         lock = self._get_thread_lock(channel_id, thread_ts)
         async with lock:
-            await self._safe_react(client, "add", channel_id, event_ts, "eyes")
+            if react:
+                await self._safe_react(client, "add", channel_id, event_ts, "eyes")
             status_emoji = "white_check_mark"
             progress_ts: str | None = None
             progress_finalized = False
@@ -1627,8 +2026,9 @@ class SlackAgyBot:
                         blocks=[],
                     )
                 self._active_cancels.pop((channel_id, thread_ts), None)
-                await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
-                await self._safe_react(client, "add", channel_id, event_ts, status_emoji)
+                if react:
+                    await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
+                    await self._safe_react(client, "add", channel_id, event_ts, status_emoji)
 
     async def start(self) -> None:
         """Verify bot identity and run the Slack Socket Mode event loop."""

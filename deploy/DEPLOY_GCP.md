@@ -126,7 +126,7 @@ gcloud compute scp --recurse C:\Users\louis\.gemini\antigravity\scratch\slack-an
   - `@Antigravity !status`：查看目前 `agy` 版本、工作目錄、`sandbox` 狀態、額度、本 Thread 的 `conversation_id` 與 Muse 喚醒狀態。
   - `@Antigravity !reset`（或 `!new`）：清除這個 Thread 的記憶，下次提問重開新對話。
   - `@Antigravity !muse <指令或問題>`：透過 Muse Mail 喚醒 Muse 到這個 Thread 回覆（例如 `!muse !status`、`!muse !critique`）。
-  - `@Antigravity !discuss <題目>`：Antigravity 先回覆，完成後自動喚醒 Muse 到同一個 Thread 做 `!critique` 挑刺討論。
+  - `@Antigravity !discuss [2|3] <題目>`：Antigravity × Muse 自動來回交叉討論（預設 2 回合，最多 3 回合，含最終結案總結；過程中可點按鈕或打 `!stop` 中止）。
 
 ### 選配：設定 Google Apps Script 喚醒 Meta Muse（2 分鐘）
 GCP `e2-micro` 預設會擋對外 SMTP（25 / 465 / 587），因此推薦用專案內建的 [`deploy/muse_mail_bridge.gs`](./muse_mail_bridge.gs) 透過 HTTPS（443）請你已驗證的 Gmail 寄信到 `@muse.ai`（內建 `@muse.ai` 收件人限制與 `MUSE_WEBHOOK_SECRET` 驗證，防止被當成開放中繼）：
