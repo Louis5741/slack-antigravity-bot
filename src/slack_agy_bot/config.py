@@ -79,11 +79,36 @@ class BotConfig:
     agy_mode: str = "auto"
     agy_routing_mode: str = "auto"
     quota_watch_interval_seconds: int = 300
+    muse_email_to: str | None = None
+    muse_webhook_url: str | None = None
+    muse_webhook_secret: str | None = None
+    muse_smtp_host: str | None = None
+    muse_smtp_port: int = 465
+    muse_smtp_user: str | None = None
+    muse_smtp_password: str | None = None
+    muse_smtp_from: str | None = None
+    muse_default_channel_name: str | None = None
 
     @property
     def default_model(self) -> str:
         """Return the default model slug, preferring Claude Sonnet when AGY_MODEL is unset."""
         return self.agy_model or self.claude_sonnet_model
+
+    @property
+    def muse_transport(self) -> str:
+        """Return the active Muse Mail transport ('webhook', 'smtp', or 'none')."""
+        if not self.muse_email_to:
+            return "none"
+        if self.muse_webhook_url:
+            return "webhook"
+        if self.muse_smtp_host and self.muse_smtp_user and self.muse_smtp_password:
+            return "smtp"
+        return "none"
+
+    @property
+    def muse_trigger_enabled(self) -> bool:
+        """Return True when Muse Mail wake-up is fully configured."""
+        return self.muse_transport != "none"
 
 
 def load_config(
@@ -176,6 +201,25 @@ def load_config(
         minimum=10,
     )
 
+    muse_email_to = (env.get("MUSE_EMAIL_TO") or "").strip() or None
+    muse_webhook_url = (env.get("MUSE_WEBHOOK_URL") or "").strip() or None
+    if muse_webhook_url and not muse_webhook_url.lower().startswith(("http://", "https://")):
+        raise ConfigError(
+            f"MUSE_WEBHOOK_URL must start with 'http://' or 'https://', got {muse_webhook_url!r}"
+        )
+    muse_webhook_secret = (env.get("MUSE_WEBHOOK_SECRET") or "").strip() or None
+    muse_smtp_host = (env.get("MUSE_SMTP_HOST") or "").strip() or None
+    muse_smtp_port = _parse_int(
+        env.get("MUSE_SMTP_PORT"),
+        default=465,
+        name="MUSE_SMTP_PORT",
+        minimum=1,
+    )
+    muse_smtp_user = (env.get("MUSE_SMTP_USER") or "").strip() or None
+    muse_smtp_password = (env.get("MUSE_SMTP_PASSWORD") or "").strip() or None
+    muse_smtp_from = (env.get("MUSE_SMTP_FROM") or "").strip() or None
+    muse_default_channel_name = (env.get("MUSE_DEFAULT_CHANNEL_NAME") or "").strip() or None
+
     return BotConfig(
         slack_bot_token=bot_token,
         slack_app_token=app_token,
@@ -198,4 +242,13 @@ def load_config(
         agy_mode=agy_mode,
         agy_routing_mode=agy_routing_mode,
         quota_watch_interval_seconds=quota_watch_interval_seconds,
+        muse_email_to=muse_email_to,
+        muse_webhook_url=muse_webhook_url,
+        muse_webhook_secret=muse_webhook_secret,
+        muse_smtp_host=muse_smtp_host,
+        muse_smtp_port=muse_smtp_port,
+        muse_smtp_user=muse_smtp_user,
+        muse_smtp_password=muse_smtp_password,
+        muse_smtp_from=muse_smtp_from,
+        muse_default_channel_name=muse_default_channel_name,
     )

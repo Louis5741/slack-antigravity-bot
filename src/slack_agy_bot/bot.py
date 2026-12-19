@@ -28,6 +28,7 @@ from .formatting import (
     split_slack_message,
 )
 from .model_router import choose_claude_model
+from .muse_trigger import MuseTrigger, MuseTriggerRequest
 from .slack_context import (
     AuthorResolver,
     build_prompt,
@@ -161,6 +162,7 @@ class _PromptAction:
     prompt: str
     override_model: str | None = None
     allow_google_once: bool = False
+    followup_muse_instruction: str | None = None
 
 
 def _format_bucket_line(label: str, pct: int | None, reset_time: str | None) -> str:
@@ -216,14 +218,17 @@ class SlackAgyBot:
         runner: AgyRunner | None = None,
         app: AsyncApp | None = None,
         author_resolver: AuthorResolver | None = None,
+        muse_trigger: MuseTrigger | None = None,
     ) -> None:
         self.config = config
         self.state_store = state_store or StateStore(config.state_db_path)
         self.runner = runner or AgyRunner(config)
         self.author_resolver = author_resolver or AuthorResolver()
+        self.muse_trigger = muse_trigger or MuseTrigger(config)
         self.app = app or AsyncApp(token=config.slack_bot_token)
         self._thread_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._active_cancels: dict[tuple[str, str], asyncio.Event] = {}
+        self._channel_name_cache: dict[str, str | None] = {}
         self._semaphore = asyncio.Semaphore(config.max_concurrent_runs)
         self._bot_user_id: str | None = None
         self._usage_cache: tuple[float, QuotaSnapshot] | None = None
@@ -672,17 +677,199 @@ class SlackAgyBot:
             except Exception as exc:
                 logger.warning("Quota watcher loop iteration failed: %s", exc)
 
+    async def _resolve_channel_name(self, client: Any, channel_id: str) -> str | None:
+        if channel_id in self._channel_name_cache:
+            return self._channel_name_cache[channel_id]
+
+        name: str | None = None
+        conv_info_fn = getattr(client, "conversations_info", None)
+        if callable(conv_info_fn):
+            try:
+                resp = await conv_info_fn(channel=channel_id)
+                channel_obj = _slack_get(resp, "channel")
+                if isinstance(channel_obj, Mapping):
+                    raw_name = channel_obj.get("name")
+                    if raw_name:
+                        name = str(raw_name).strip().lstrip("#") or None
+            except Exception as exc:
+                logger.debug("Could not resolve channel name for %s: %s", channel_id, exc)
+
+        if not name and self.config.muse_default_channel_name:
+            name = self.config.muse_default_channel_name.strip().lstrip("#") or None
+        self._channel_name_cache[channel_id] = name
+        return name
+
+    async def _resolve_permalink(
+        self,
+        client: Any,
+        channel_id: str,
+        message_ts: str,
+    ) -> str | None:
+        permalink_fn = getattr(client, "chat_getPermalink", None)
+        if not callable(permalink_fn):
+            return None
+        try:
+            resp = await permalink_fn(channel=channel_id, message_ts=message_ts)
+            raw = _slack_get(resp, "permalink")
+            return str(raw) if raw else None
+        except Exception as exc:
+            logger.debug("Could not resolve permalink for %s/%s: %s", channel_id, message_ts, exc)
+            return None
+
+    def _muse_not_configured_hint(self) -> str:
+        return "\n".join(
+            [
+                "尚未設定 **Muse Mail 喚醒** 功能，請先在 `.env` 設定後重啟 Bot：",
+                "• `MUSE_EMAIL_TO=你的@muse.ai`",
+                "• 方式一（**推薦，GCP `e2-micro` 不會被擋 SMTP**）：設定 `MUSE_WEBHOOK_URL` 與 `MUSE_WEBHOOK_SECRET`（使用 `deploy/muse_mail_bridge.gs` 部署 Google Apps Script Web App）。",
+                "• 方式二（SMTP 備援）：設定 `MUSE_SMTP_HOST`、`MUSE_SMTP_USER`、`MUSE_SMTP_PASSWORD`。",
+            ]
+        )
+
+    async def _trigger_muse_in_thread(
+        self,
+        instruction: str,
+        channel_id: str,
+        thread_ts: str,
+        event_ts: str,
+        client: Any,
+        *,
+        react: bool = True,
+    ) -> bool:
+        if not self.muse_trigger.enabled:
+            await client.chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text=self._muse_not_configured_hint(),
+            )
+            return False
+
+        if react and event_ts:
+            await self._safe_react(client, "add", channel_id, event_ts, "eyes")
+
+        channel_name = await self._resolve_channel_name(client, channel_id)
+        permalink = await self._resolve_permalink(client, channel_id, thread_ts)
+        bot_user_id = await self._ensure_bot_user_id(client)
+        context_messages = await collect_thread_context(
+            client=client,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            current_ts=event_ts or thread_ts,
+            bot_user_id=bot_user_id,
+            last_seen_ts=None,
+            author_resolver=self.author_resolver,
+            max_messages=6,
+        )
+        context_snippet = "\n".join(
+            f"- [{item.author}]: {item.text}" for item in context_messages
+        )
+
+        result = await self.muse_trigger.send(
+            MuseTriggerRequest(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                instruction=instruction,
+                channel_name=channel_name,
+                permalink=permalink,
+                context_snippet=context_snippet or None,
+            )
+        )
+        if result.ok:
+            preview = " ".join(instruction.split())
+            if len(preview) > 120:
+                preview = f"{preview[:120]}…"
+            await client.chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text=(
+                    f"📨 已透過 Muse Mail 喚醒 Muse（`{result.transport}` → `{result.recipient}`）\n"
+                    f"• 指令：`{preview}`\n"
+                    "• 預計 15～40 秒內 Muse 會直接回覆在這個 Thread。"
+                ),
+            )
+            if react and event_ts:
+                await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
+                await self._safe_react(client, "add", channel_id, event_ts, "white_check_mark")
+            return True
+
+        await client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=thread_ts,
+            text=f"❌ 喚醒 Muse 失敗（`{result.transport}`）：`{result.error or '未知錯誤'}`",
+        )
+        if react and event_ts:
+            await self._safe_react(client, "remove", channel_id, event_ts, "eyes")
+            await self._safe_react(client, "add", channel_id, event_ts, "x")
+        return False
+
     async def _handle_meta_command(
         self,
         command: str,
         channel_id: str,
         thread_ts: str,
         client: Any,
+        event_ts: str = "",
     ) -> tuple[bool, _PromptAction | None]:
         raw = command.strip()
         parts = raw.split(maxsplit=1)
         head = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if head == "!help" and not rest:
+            lines = [
+                "*Antigravity Bot 常用指令*",
+                "• `!status`：查看 Bot、模型、額度、Thread ID 與 Muse 喚醒狀態",
+                "• `!usage`：即時查詢 Claude / Gemini 剩餘額度",
+                "• `!auto` / `!sonnet` / `!opus`：切換這個 Thread 的模型（後方可接問題單次使用）",
+                "• `!model [模型名稱|default]`：查看或指定模型",
+                "• `!allow-google [once <問題>]` / `!claude-only`：管理 Google 備援模型權限",
+                "• `!stop`：中止這個 Thread 執行中的任務",
+                "• `!reset`（或 `!new`）：清除這個 Thread 的對話記憶",
+                "",
+                "*Meta Muse 協作喚醒（需設定 Muse Mail）*",
+                "• `!muse <指令或問題>`：透過 Muse Mail 喚醒 Muse 並要求回覆在這個 Thread",
+                "• `!muse !status` / `!muse !critique`：轉交 `slack-commands` 指令給 Muse",
+                "• `!discuss <題目>`：Antigravity 先回答，完成後自動喚醒 Muse 進行 `!critique` 挑刺討論",
+            ]
+            await client.chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text="\n".join(lines),
+            )
+            return True, None
+
+        if head == "!muse":
+            instruction = rest or "請讀取這個 Slack Thread 的最新對話並回覆你的觀點。"
+            await self._trigger_muse_in_thread(
+                instruction=instruction,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                client=client,
+                react=True,
+            )
+            return True, None
+
+        if head == "!discuss":
+            if not rest:
+                await client.chat_postMessage(
+                    channel=channel_id,
+                    thread_ts=thread_ts,
+                    text="請在 `!discuss` 後面輸入要讓 Antigravity 與 Muse 一起討論的題目。",
+                )
+                return True, None
+            if not self.muse_trigger.enabled:
+                await client.chat_postMessage(
+                    channel=channel_id,
+                    thread_ts=thread_ts,
+                    text=self._muse_not_configured_hint(),
+                )
+                return True, None
+            followup = (
+                f"!critique 請先閱讀剛才 Antigravity 在這個 Thread 針對「{rest[:120]}」的回覆，"
+                "指出其中的盲點、風險或不同觀點，並補充你的建議。"
+            )
+            return False, _PromptAction(prompt=rest, followup_muse_instruction=followup)
 
         if head == "!stop" and not rest:
             cancel_event = self._active_cancels.get((channel_id, thread_ts))
@@ -925,6 +1112,11 @@ class SlackAgyBot:
             claude_wk = f"{usage.claude_weekly.remaining_pct}%" if usage and usage.claude_weekly else "未知"
             gem_5h = f"{usage.gemini_5h.remaining_pct}%" if usage and usage.gemini_5h else "未知"
             gem_wk = f"{usage.gemini_weekly.remaining_pct}%" if usage and usage.gemini_weekly else "未知"
+            muse_status = (
+                f"已啟用（`{self.muse_trigger.transport}` → `{self.muse_trigger.recipient}`）"
+                if self.muse_trigger.enabled
+                else "未設定（設定 `MUSE_EMAIL_TO` 後可用 `!muse` / `!discuss`）"
+            )
             lines = [
                 "*Antigravity Bot 狀態*",
                 f"• `agy` 版本：`{version}`",
@@ -936,6 +1128,7 @@ class SlackAgyBot:
                 f"• 執行模式：`{self.config.agy_mode or 'default'}` | Sandbox：`{'on' if self.config.agy_sandbox else 'off'}` | Timeout：`{self.config.agy_timeout}`",
                 f"• 工作目錄：`{self.config.agy_workspace}`",
                 f"• Thread 對話 ID：`{session.conversation_id if session else '（尚未建立）'}`",
+                f"• Muse 喚醒：{muse_status}",
             ]
             await client.chat_postMessage(
                 channel=channel_id,
@@ -979,16 +1172,22 @@ class SlackAgyBot:
                 thread_ts=thread_ts,
                 text=(
                     "請在 `@Antigravity` 後面輸入指令"
-                    "（常用：`!status`、`!usage`、`!auto`、`!sonnet`、`!opus`、`!stop`、`!reset`、`!allow-google`）。"
+                    "（常用：`!help`、`!status`、`!usage`、`!auto`、`!sonnet`、`!opus`、`!stop`、`!reset`、`!muse`、`!discuss`）。"
                 ),
             )
             return
 
-        handled, action = await self._handle_meta_command(raw_prompt, channel_id, thread_ts, client)
+        handled, action = await self._handle_meta_command(
+            raw_prompt,
+            channel_id,
+            thread_ts,
+            client,
+            event_ts=event_ts,
+        )
         if handled or action is None:
             return
 
-        await self._run_prompt_in_thread(
+        succeeded = await self._run_prompt_in_thread(
             prompt=action.prompt,
             channel_id=channel_id,
             thread_ts=thread_ts,
@@ -998,6 +1197,15 @@ class SlackAgyBot:
             override_model=action.override_model,
             allow_google_once=action.allow_google_once,
         )
+        if succeeded and action.followup_muse_instruction:
+            await self._trigger_muse_in_thread(
+                instruction=action.followup_muse_instruction,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                client=client,
+                react=False,
+            )
 
     async def _run_prompt_in_thread(
         self,
@@ -1010,7 +1218,7 @@ class SlackAgyBot:
         override_model: str | None = None,
         allow_google_once: bool = False,
         context_before_ts: str | None = None,
-    ) -> None:
+    ) -> bool:
         bot_user_id = await self._ensure_bot_user_id(client)
         lock = self._get_thread_lock(channel_id, thread_ts)
         async with lock:
@@ -1057,7 +1265,7 @@ class SlackAgyBot:
                                 usage.claude_reset_time if usage else None,
                             ),
                         )
-                        return
+                        return False
                 else:
                     usage = await self._get_usage()
                     if usage is not None and usage.claude_exhausted:
@@ -1091,7 +1299,7 @@ class SlackAgyBot:
                                     usage.claude_reset_time,
                                 ),
                             )
-                            return
+                            return False
 
                 session = self.state_store.get_session(channel_id, thread_ts)
                 context_messages = await collect_thread_context(
@@ -1190,7 +1398,7 @@ class SlackAgyBot:
                             thread_ts=thread_ts,
                             text=cancel_text,
                         )
-                    return
+                    return False
 
                 if (
                     not result.ok
@@ -1222,7 +1430,7 @@ class SlackAgyBot:
                                     thread_ts=thread_ts,
                                     text=cancel_text,
                                 )
-                            return
+                            return False
                     else:
                         self.state_store.set_pending_prompt(channel_id, thread_ts, prompt)
                         if user_id:
@@ -1251,14 +1459,14 @@ class SlackAgyBot:
                             blocks=blocks,
                         ):
                             progress_finalized = True
-                            return
+                            return False
                         await client.chat_postMessage(
                             channel=channel_id,
                             thread_ts=thread_ts,
                             text=alert_text,
                             blocks=blocks,
                         )
-                        return
+                        return False
 
                 if not result.ok:
                     status_emoji = "x"
@@ -1271,13 +1479,13 @@ class SlackAgyBot:
                         blocks=[],
                     ):
                         progress_finalized = True
-                        return
+                        return False
                     await client.chat_postMessage(
                         channel=channel_id,
                         thread_ts=thread_ts,
                         text=err_text,
                     )
-                    return
+                    return False
 
                 # Clear any stale pending prompt on a successful execution.
                 pref = self.state_store.get_thread_preference(channel_id, thread_ts)
@@ -1389,6 +1597,7 @@ class SlackAgyBot:
                         conversation_id=result.conversation_id,
                         last_seen_ts=last_reply_ts,
                     )
+                return True
             except Exception as exc:
                 status_emoji = "x"
                 logger.exception("Unhandled error processing Slack event in %s/%s", channel_id, thread_ts)
@@ -1407,6 +1616,7 @@ class SlackAgyBot:
                         thread_ts=thread_ts,
                         text=err_msg,
                     )
+                return False
             finally:
                 if progress_ts and not progress_finalized:
                     await self._safe_chat_update(

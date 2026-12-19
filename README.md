@@ -9,9 +9,10 @@
 - **安全隔離**：
   - `ALLOWED_USER_IDS` 白名單採 Fail-Closed（未設定拒絕啟動），並自動忽略所有 Bot 訊息防止無限互叫。
   - 工作目錄限定在 `~/workspace`，預設開啟 `agy` `auto` 模式與 `--sandbox`。
-- **Thread 記憶＋Muse 上下文**：
+- **Thread 記憶＋Muse 協作喚醒**：
   - SQLite（`data/state.db`）記住每個 Slack Thread 對應的 `agy` `conversation_id`。
   - 每次被 `@Antigravity` 喚醒時，自動抓取該 Thread 上次之後新增的其他人或 Muse 回覆作為上下文。
+  - 可選用 **Muse Mail (`@muse.ai`)** 喚醒橋接（支援 Google Apps Script HTTPS Webhook，避開 GCP `e2-micro` SMTP 限制，也提供 SMTP 備援），在 Slack 直接用 `!muse`、`!discuss` 叫醒 Muse 進同一個 Thread 討論。
 - **長文保護**：超過 3,500 字自動安全分段（不截斷 Markdown 程式碼區塊），超過 12,000 字自動附上 `response.md`。
 
 ## 快速開始

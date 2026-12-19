@@ -121,3 +121,53 @@ def test_claude_and_google_model_helpers_and_overrides() -> None:
     assert is_claude_model("Claude-Opus-5-5-High") is True
     assert is_google_model("claude-sonnet-5-5-medium") is False
     assert is_google_model("gemini-4-neon-medium") is True
+
+
+def test_muse_mail_config_defaults_transports_and_validation() -> None:
+    default_cfg = load_config(environ=_base_env())
+    assert default_cfg.muse_email_to is None
+    assert default_cfg.muse_transport == "none"
+    assert default_cfg.muse_trigger_enabled is False
+    assert default_cfg.muse_smtp_port == 465
+
+    # Webhook takes precedence over SMTP when both are configured
+    both_env = _base_env()
+    both_env.update(
+        {
+            "MUSE_EMAIL_TO": "agent@muse.ai",
+            "MUSE_WEBHOOK_URL": "https://script.google.com/macros/s/id/exec",
+            "MUSE_WEBHOOK_SECRET": "secret123",
+            "MUSE_SMTP_HOST": "smtp.gmail.com",
+            "MUSE_SMTP_USER": "me@gmail.com",
+            "MUSE_SMTP_PASSWORD": "pw",
+            "MUSE_DEFAULT_CHANNEL_NAME": "ai-room",
+        }
+    )
+    both_cfg = load_config(environ=both_env)
+    assert both_cfg.muse_transport == "webhook"
+    assert both_cfg.muse_trigger_enabled is True
+    assert both_cfg.muse_default_channel_name == "ai-room"
+
+    # SMTP fallback when webhook is unset
+    smtp_env = _base_env()
+    smtp_env.update(
+        {
+            "MUSE_EMAIL_TO": "agent@muse.ai",
+            "MUSE_SMTP_HOST": "smtp.gmail.com",
+            "MUSE_SMTP_PORT": "587",
+            "MUSE_SMTP_USER": "me@gmail.com",
+            "MUSE_SMTP_PASSWORD": "pw",
+            "MUSE_SMTP_FROM": "sender@gmail.com",
+        }
+    )
+    smtp_cfg = load_config(environ=smtp_env)
+    assert smtp_cfg.muse_transport == "smtp"
+    assert smtp_cfg.muse_trigger_enabled is True
+    assert smtp_cfg.muse_smtp_port == 587
+    assert smtp_cfg.muse_smtp_from == "sender@gmail.com"
+
+    # Invalid webhook URL raises ConfigError
+    bad_env = _base_env()
+    bad_env["MUSE_WEBHOOK_URL"] = "ftp://invalid.example.com"
+    with pytest.raises(ConfigError, match="MUSE_WEBHOOK_URL"):
+        load_config(environ=bad_env)

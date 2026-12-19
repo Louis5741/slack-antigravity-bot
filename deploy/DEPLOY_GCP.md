@@ -122,8 +122,31 @@ gcloud compute scp --recurse C:\Users\louis\.gemini\antigravity\scratch\slack-an
   2. 接著在同一個 Thread 輸入 `@Antigravity 根據上面 Muse 的方案實作測試`。
   3. Bot 會自動擷取上次之後的新訊息（含 `[Muse]` 回覆）並透過 `--conversation` 接續原對話。
 - **內建快捷指令**：
-  - `@Antigravity !status`：查看目前 `agy` 版本、工作目錄、`sandbox` 狀態與本 Thread 的 `conversation_id`。
+  - `@Antigravity !help`：列出所有 Antigravity 與 Muse 協作指令。
+  - `@Antigravity !status`：查看目前 `agy` 版本、工作目錄、`sandbox` 狀態、額度、本 Thread 的 `conversation_id` 與 Muse 喚醒狀態。
   - `@Antigravity !reset`（或 `!new`）：清除這個 Thread 的記憶，下次提問重開新對話。
+  - `@Antigravity !muse <指令或問題>`：透過 Muse Mail 喚醒 Muse 到這個 Thread 回覆（例如 `!muse !status`、`!muse !critique`）。
+  - `@Antigravity !discuss <題目>`：Antigravity 先回覆，完成後自動喚醒 Muse 到同一個 Thread 做 `!critique` 挑刺討論。
+
+### 選配：設定 Google Apps Script 喚醒 Meta Muse（2 分鐘）
+GCP `e2-micro` 預設會擋對外 SMTP（25 / 465 / 587），因此推薦用專案內建的 [`deploy/muse_mail_bridge.gs`](./muse_mail_bridge.gs) 透過 HTTPS（443）請你已驗證的 Gmail 寄信到 `@muse.ai`（內建 `@muse.ai` 收件人限制與 `MUSE_WEBHOOK_SECRET` 驗證，防止被當成開放中繼）：
+1. 前往 [script.google.com](https://script.google.com) 建立新專案，貼上 `deploy/muse_mail_bridge.gs` 內容。
+2. 左側 **專案設定 → 指令碼屬性** 新增 `MUSE_WEBHOOK_SECRET`（填入一段隨機密鑰）。
+3. 右上 **部署 → 新增部署作業 → 網頁應用程式**：
+   - 執行身分：**我**
+   - 誰可以存取：**所有人**
+4. 複製部署後的 Web App URL（結尾為 `/exec`），填入 `.env` 後重啟服務：
+   ```dotenv
+   MUSE_EMAIL_TO=你的@muse.ai
+   MUSE_WEBHOOK_URL=https://script.google.com/macros/s/你的部署ID/exec
+   MUSE_WEBHOOK_SECRET=同一組隨機密鑰
+   # 選填：若未開放 channels:read scope，可設定預設頻道名稱方便寫入信件標題
+   MUSE_DEFAULT_CHANNEL_NAME=你的頻道名稱
+   ```
+   ```bash
+   systemctl --user restart slack-agy-bot
+   ```
+   之後在 Slack 輸入 `@Antigravity !status` 看到「Muse 喚醒：已啟用（`webhook` → ...）」即完成。
 
 ---
 

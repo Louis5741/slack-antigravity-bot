@@ -600,3 +600,181 @@ async def test_async_slack_response_object_updates_progress_and_clears_button(
     assert final_update["blocks"] == []
     assert "✅" in final_update["text"]
     assert "All clear!" in final_update["text"]
+
+
+class _FakeMuseTrigger:
+    def __init__(self, enabled: bool = True, ok: bool = True, error: str | None = None) -> None:
+        self.enabled = enabled
+        self.transport = "webhook" if enabled else "none"
+        self.recipient = "agent@muse.ai" if enabled else ""
+        self._ok = ok
+        self._error = error
+        self.requests: list[Any] = []
+
+    async def send(self, request: Any) -> Any:
+        from slack_agy_bot.muse_trigger import MuseTriggerResult
+
+        self.requests.append(request)
+        return MuseTriggerResult(
+            ok=self._ok,
+            transport=self.transport,
+            recipient=self.recipient,
+            error=self._error,
+        )
+
+
+def _make_bot_with_muse(
+    tmp_path: Path,
+    muse_trigger: Any,
+    runner: Any = None,
+) -> SlackAgyBot:
+    cfg = BotConfig(
+        slack_bot_token="xoxb-test",
+        slack_app_token="xapp-test",
+        allowed_user_ids=frozenset({"U_OWNER"}),
+        agy_bin="agy",
+        agy_workspace=tmp_path / "workspace",
+        agy_sandbox=True,
+        agy_timeout="10m",
+        agy_model=None,
+        agy_effort=None,
+        state_db_path=tmp_path / "state.db",
+        max_concurrent_runs=2,
+        max_thread_context_messages=30,
+        log_level="INFO",
+    )
+    return SlackAgyBot(
+        config=cfg,
+        state_store=StateStore(cfg.state_db_path),
+        runner=runner or _FakeRunner(),
+        muse_trigger=muse_trigger,
+    )
+
+
+@pytest.mark.asyncio
+async def test_help_and_status_show_muse_state(tmp_path: Path) -> None:
+    unconfigured = _FakeMuseTrigger(enabled=False)
+    bot = _make_bot_with_muse(tmp_path, muse_trigger=unconfigured)
+    client = _FakeClient()
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !help"},
+        client,
+    )
+    assert "!muse" in client.posted[-1]["text"]
+    assert "!discuss" in client.posted[-1]["text"]
+
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !status"},
+        client,
+    )
+    assert "未設定" in client.posted[-1]["text"]
+
+    configured = _FakeMuseTrigger(enabled=True)
+    bot2 = _make_bot_with_muse(tmp_path / "bot2", muse_trigger=configured)
+    await bot2.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !status"},
+        client,
+    )
+    assert "已啟用" in client.posted[-1]["text"]
+    assert "agent@muse.ai" in client.posted[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_muse_command_unconfigured_success_and_failure(tmp_path: Path) -> None:
+    client = _FakeClient()
+
+    # Unconfigured shows setup hint
+    bot_off = _make_bot_with_muse(tmp_path / "off", muse_trigger=_FakeMuseTrigger(enabled=False))
+    await bot_off.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !muse !status"},
+        client,
+    )
+    assert "MUSE_EMAIL_TO" in client.posted[-1]["text"]
+
+    # Configured with instruction
+    trigger_ok = _FakeMuseTrigger(enabled=True, ok=True)
+    bot_ok = _make_bot_with_muse(tmp_path / "ok", muse_trigger=trigger_ok)
+    await bot_ok.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !muse !status"},
+        client,
+    )
+    assert len(trigger_ok.requests) == 1
+    assert trigger_ok.requests[0].instruction == "!status"
+    assert "已透過 Muse Mail 喚醒" in client.posted[-1]["text"]
+    assert ("add", "C1", "100.003", "white_check_mark") in client.reactions
+
+    # Bare !muse uses default instruction
+    await bot_ok.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !muse"},
+        client,
+    )
+    assert len(trigger_ok.requests) == 2
+    assert "最新對話" in trigger_ok.requests[1].instruction
+
+    # Failure reacts with x
+    trigger_fail = _FakeMuseTrigger(enabled=True, ok=False, error="timeout")
+    bot_fail = _make_bot_with_muse(tmp_path / "fail", muse_trigger=trigger_fail)
+    await bot_fail.handle_message_event(
+        {"channel": "C1", "ts": "100.005", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !muse hi"},
+        client,
+    )
+    assert "喚醒 Muse 失敗" in client.posted[-1]["text"]
+    assert "timeout" in client.posted[-1]["text"]
+    assert ("add", "C1", "100.005", "x") in client.reactions
+
+
+@pytest.mark.asyncio
+async def test_discuss_command_chains_antigravity_and_muse(tmp_path: Path) -> None:
+    client = _FakeClient()
+
+    # Empty topic shows usage hint
+    trigger_ok = _FakeMuseTrigger(enabled=True, ok=True)
+    runner = _FakeRunner(response_text="My architecture proposal.")
+    bot = _make_bot_with_muse(tmp_path / "ok", muse_trigger=trigger_ok, runner=runner)
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.002", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !discuss"},
+        client,
+    )
+    assert len(runner.calls) == 0
+    assert len(trigger_ok.requests) == 0
+
+    # Unconfigured blocks before running Antigravity
+    bot_off = _make_bot_with_muse(tmp_path / "off", muse_trigger=_FakeMuseTrigger(enabled=False), runner=runner)
+    await bot_off.handle_message_event(
+        {"channel": "C1", "ts": "100.003", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !discuss cache design"},
+        client,
+    )
+    assert len(runner.calls) == 0
+    assert "MUSE_EMAIL_TO" in client.posted[-1]["text"]
+
+    # Configured & Antigravity succeeds -> wakes Muse with !critique
+    await bot.handle_message_event(
+        {"channel": "C1", "ts": "100.004", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !discuss cache design"},
+        client,
+    )
+    assert len(runner.calls) == 1
+    assert len(trigger_ok.requests) == 1
+    assert trigger_ok.requests[0].instruction.startswith("!critique")
+    assert "cache design" in trigger_ok.requests[0].instruction
+
+    # Antigravity fails -> does NOT wake Muse
+    class _FailingRunner(_FakeRunner):
+        async def run(self, prompt: str, conversation_id: str | None = None, model: str | None = None) -> AgyResult:
+            return AgyResult(
+                ok=False,
+                conversation_id="",
+                response="",
+                error="boom",
+                status="ERROR",
+                duration_seconds=0.1,
+                stderr="",
+            )
+
+    trigger_never = _FakeMuseTrigger(enabled=True, ok=True)
+    bot_fail = _make_bot_with_muse(tmp_path / "fail", muse_trigger=trigger_never, runner=_FailingRunner())
+    await bot_fail.handle_message_event(
+        {"channel": "C1", "ts": "100.005", "thread_ts": "100.001", "user": "U_OWNER", "text": "<@UAGY> !discuss db schema"},
+        client,
+    )
+    assert len(trigger_never.requests) == 0
